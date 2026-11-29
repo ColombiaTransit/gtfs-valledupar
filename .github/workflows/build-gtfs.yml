@@ -1,0 +1,62 @@
+name: Build and validate GTFS
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - scripts/build_gtfs.py
+      - scripts/check_gtfs.py
+      - scripts/validate_geometry.py
+      - research/r513l-candidate-patterns.json
+      - data/sivalliu/**
+      - .github/workflows/build-gtfs.yml
+  pull_request:
+    paths:
+      - scripts/**
+      - data/sivalliu/**
+      - .github/workflows/build-gtfs.yml
+permissions:
+  contents: read
+env:
+  VALIDATOR_VERSION: 8.0.1
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'holidays>=0.60'
+      - name: Build draft feed
+        run: python scripts/build_gtfs.py
+      - name: Offline checks
+        run: python scripts/check_gtfs.py
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: MobilityData GTFS validator
+        run: |
+          curl --fail --location --retry 3 -o validator.jar \
+            "https://github.com/MobilityData/gtfs-validator/releases/download/v${VALIDATOR_VERSION}/gtfs-validator-${VALIDATOR_VERSION}-cli.jar"
+          java -jar validator.jar -i build/gtfs-valledupar.zip -o build/validation -c co
+          python3 - <<'PY'
+          import json, sys
+          r = json.load(open('build/validation/report.json'))
+          notices = r.get('notices', [])
+          for n in notices:
+              print(f"{n['severity']:8} {n['code']} ({n['totalNotices']})")
+          errors = [n for n in notices if n['severity'] == 'ERROR']
+          sys.exit(1 if errors else 0)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gtfs-valledupar-draft
+          path: |
+            build/gtfs-valledupar.zip
+            build/build-report.json
+            build/validation/
+          retention-days: 30
