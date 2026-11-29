@@ -1,0 +1,225 @@
+"""Build a DRAFT GTFS feed for SIVA Valledupar from the archived SIVAlliu snapshot.
+
+Inputs: data/sivalliu (raw API snapshot), research/r513l-candidate-patterns.json,
+and the corrected patterns produced by scripts/validate_geometry.py.
+Output: build/gtfs/*.txt, build/gtfs-valledupar.zip, build/build-report.json.
+
+Everything schedule-related is an estimate; see ASSUMPTIONS and research/*.md.
+"""
+import csv
+import json
+import math
+import re
+import sys
+import zipfile
+from datetime import date
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import validate_geometry as vg  # noqa: E402
+
+ROOT = Path("data/sivalliu")
+OUT = Path("build/gtfs")
+ZIP = Path("build/gtfs-valledupar.zip")
+REPORT = Path("build/build-report.json")
+
+FEED_VERSION = "0.1.0-draft"
+START, END = date(2026, 12, 1), date(2027, 11, 30)
+SPEED_KMH = 22          # assumed commercial speed incl. dwell (Moovit loop times imply 22-26 km/h)
+MAX_STOP_DISTANCE = 50  # m; stops further from their shape are left out and reported
+FLEET_FACTOR = 2.0      # 2026 average 55 buses/day vs 110 in the 2024 PSO peak fleet
+SERVICES = {            # first/last departure window (Moovit; API service window ends 1 h later)
+    "LV": dict(days=(1, 1, 1, 1, 1, 0, 0), start="05:00:00", end="19:00:00"),
+    "SAB": dict(days=(0, 0, 0, 0, 0, 1, 0), start="06:00:00", end="18:00:00"),
+}
+FARE = dict(price="3300", currency="COP", transfer_duration=2700)  # Decreto 0216/2026; 45 min transfer unverified for 2026
+
+# source route -> public route. pso = 2024 PSO weekday peak headway (min).
+ROUTES = {
+    "R100": dict(short="100", long="P. Milagros / Hurtado - P. Milagros", pso=12, loop=True),
+    "R101": dict(short="101", long="P. Milagros / Hurtado - P. Milagros", pso=12, loop=True),
+    "R214": dict(short="214", long="V. Dariana / Centro - Los Cocos", pso=8),
+    "R313": dict(short="313", long="L. Morales / Centro - Mercado", pso=9),
+    "R316": dict(short="316", long="Terminal / Gobernación - Aeropuerto", pso=10),
+    "R412": dict(short="412", long="450 Años / Centro - V. Rosario", pso=8),
+    "R513": dict(short="513", long="Lorenzo Morales / Terminal - Gobernación", pso=9, candidate="R513L"),
+    "R515": dict(short="515", long="La Nevada / Centro - C.C Mayales", pso=8),
+    "R561": dict(short="561", long="D. Alberto / Loperena - Mercado", pso=8),
+    "R562": dict(short="562", long="La Nevada / Alcaldía - Terminal", pso=8),
+}
+EXCLUDED = {
+    "R-TUR": "Festival tourist route (25 Apr - 2 May 2026 only)",
+    "R313L": "Variant without public evidence of separate service",
+    "R515N": "Variant without public evidence of separate service",
+    "R561DA": "Variant without public evidence of separate service",
+    "R513L": "Used as current R513 alignment (temporary extension 20-09-2025)",
+}
+
+
+def holidays_between(a, b):
+    import holidays
+    return sorted(d for d in holidays.Colombia(years=range(a.year, b.year + 1)) if a <= d <= b)
+
+
+def length(points):
+    total, out = 0.0, [0.0]
+    for p, q in zip(points, points[1:]):
+        (x1, y1), (x2, y2) = vg.xy(p), vg.xy(q)
+        total += math.hypot(x2 - x1, y2 - y1)
+        out.append(total)
+    return out
+
+
+def clean(name):
+    """Headsign from a terminal stop name: drop 'PIR ' prefix and I/R direction suffix."""
+    name = re.sub(r"^PIR\s+", "", name)
+    name = re.sub(r"\s+[IR]$", "", name)
+    return name.title() if name.isupper() else name
+
+
+def text_color(hex_color):
+    r, g, b = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
+    return "000000" if 0.299 * r + 0.587 * g + 0.114 * b > 150 else "FFFFFF"
+
+
+def hms(seconds):
+    s = int(round(seconds))
+    return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+def to_sec(t):
+    h, m, s = map(int, t.split(":"))
+    return h * 3600 + m * 60 + s
+
+
+def candidate_patterns(name, stop_map):
+    """R513: reconstructed stop patterns projected on the R513L shapes."""
+    cfg = json.loads(Path("research/r513l-candidate-patterns.json").read_text())
+    poly = json.loads((ROOT / "routes" / f"{name}.json").read_text())["data"]["polyline"][0]
+    out = []
+    for p in cfg["patterns"]:
+        shape = poly[p["shape_direction"]]
+        rows = []
+        for s in p["stops"]:
+            q = vg.project({"longitude": s["lon"], "latitude": s["lat"]}, shape,
+                           s["along_m"])  # prefer the reviewed chainage on loops
+            rows.append(dict(source_stop_id=s["source_stop_id"], stop_id=stop_map[s["source_stop_id"]],
+                             distance_m=q["distance"], along_m=q["along"]))
+        out.append(dict(heading=p["heading"], shape=shape, stops=rows))
+    return out
+
+
+def main():
+    vg.main()  # regenerates geometry-review/ (corrected shapes and ordered stops)
+    patterns = json.loads(Path("geometry-review/ordered-patterns.json").read_text())
+    physical = {s["stop_id"]: s for s in json.loads(Path("geometry-review/stops.json").read_text())}
+    stop_map = {int(k): v for k, v in json.loads(Path("geometry-review/stop-id-map.json").read_text()).items()}
+    network = json.loads((ROOT / "network.json").read_text())["data"]
+    colors = {r["short_name"]: r["color"] for r in network["routes"]}
+    by_route = {}
+    for p in patterns:
+        by_route.setdefault(p["route"], []).append(p)
+
+    report = dict(feed_version=FEED_VERSION, excluded_routes=EXCLUDED, dropped_stops=[],
+                  assumptions=dict(speed_kmh=SPEED_KMH, fleet_factor=FLEET_FACTOR,
+                                   services=SERVICES, fare=FARE), routes={})
+    rows = {k: [] for k in ("routes", "trips", "stop_times", "shapes", "frequencies")}
+    used_stops = set()
+    speed = SPEED_KMH / 3.6
+
+    for src, cfg in ROUTES.items():
+        if "candidate" in cfg:
+            pats = candidate_patterns(cfg["candidate"], stop_map)
+        else:
+            pats = [dict(heading=p["heading"], shape=p["shape"], stops=p["stops"]) for p in by_route[src]]
+        if cfg.get("loop"):
+            # One full loop per departure from the PIR terminal: REGRESO leaves the PIR,
+            # IDA returns to it (source IDA patterns end at "PIR ... I").
+            ida = next(p for p in pats if p["heading"] == "IDA")
+            reg = next(p for p in pats if p["heading"] == "REGRESO")
+            offset = length(reg["shape"])[-1]
+            pats = [dict(heading="CIRCULAR", shape=reg["shape"] + ida["shape"][1:],
+                         stops=reg["stops"] + [dict(r, along_m=r["along_m"] + offset) for r in ida["stops"]])]
+        headway = int(cfg["pso"] * FLEET_FACTOR * 60)
+        rid = cfg["short"]
+        rows["routes"].append(dict(route_id=rid, agency_id="SIVA", route_short_name=rid,
+                                   route_long_name=cfg["long"], route_type=3,
+                                   route_color=colors[src].lstrip("#").upper(),
+                                   route_text_color=text_color(colors[src])))
+        rinfo = report["routes"][rid] = dict(source=cfg.get("candidate", src), headway_min=headway // 60,
+                                             patterns={})
+        for direction, p in enumerate(pats):
+            shape_id = f"{rid}_{p['heading']}"
+            dist = length(p["shape"])
+            for seq, (pt, d) in enumerate(zip(p["shape"], dist), 1):
+                rows["shapes"].append(dict(shape_id=shape_id, shape_pt_lat=pt["latitude"],
+                                           shape_pt_lon=pt["longitude"], shape_pt_sequence=seq,
+                                           shape_dist_traveled=f"{d:.1f}"))
+            stops = []
+            for s in sorted(p["stops"], key=lambda r: r["along_m"]):
+                if s["distance_m"] > MAX_STOP_DISTANCE:
+                    report["dropped_stops"].append(dict(route=rid, heading=p["heading"], **{
+                        k: s[k] for k in ("source_stop_id", "distance_m")}))
+                    continue
+                if stops and stops[-1]["stop_id"] == s["stop_id"]:
+                    continue
+                stops.append(s)
+            along = [s["along_m"] for s in stops]
+            assert along == sorted(along) and along[-1] <= dist[-1] + 1, shape_id
+            headsign = "Circular" if p["heading"] == "CIRCULAR" else clean(physical[stops[-1]["stop_id"]]["stop_name"])
+            rinfo["patterns"][p["heading"]] = dict(stops=len(stops), km=round(dist[-1] / 1000, 2),
+                                                   minutes=round((along[-1] - along[0]) / speed / 60))
+            for service, sv in SERVICES.items():
+                trip_id = f"{rid}_{p['heading']}_{service}"
+                rows["trips"].append(dict(route_id=rid, service_id=service, trip_id=trip_id,
+                                          trip_headsign=headsign, direction_id=min(direction, 1),
+                                          shape_id=shape_id))
+                rows["frequencies"].append(dict(trip_id=trip_id, start_time=sv["start"], end_time=sv["end"],
+                                                headway_secs=headway, exact_times=0))
+                t0 = to_sec(sv["start"])
+                for seq, s in enumerate(stops, 1):
+                    t = hms(t0 + (s["along_m"] - along[0]) / speed)
+                    rows["stop_times"].append(dict(trip_id=trip_id, arrival_time=t, departure_time=t,
+                                                   stop_id=s["stop_id"], stop_sequence=seq,
+                                                   shape_dist_traveled=f"{s['along_m']:.1f}",
+                                                   timepoint=1 if seq == 1 else 0))
+                    used_stops.add(s["stop_id"])
+
+    rows["stops"] = [dict(stop_id=i, stop_name=physical[i]["stop_name"], stop_lat=physical[i]["stop_lat"],
+                          stop_lon=physical[i]["stop_lon"], location_type=0) for i in sorted(used_stops)]
+    rows["agency"] = [dict(agency_id="SIVA", agency_name="SIVA - Sistema Integrado de Transporte de Valledupar",
+                           agency_url="https://siva.gov.co", agency_timezone="America/Bogota",
+                           agency_lang="es", agency_phone="+57 314 303 4175")]
+    rows["calendar"] = [dict(service_id=k, monday=v["days"][0], tuesday=v["days"][1], wednesday=v["days"][2],
+                             thursday=v["days"][3], friday=v["days"][4], saturday=v["days"][5],
+                             sunday=v["days"][6], start_date=START.strftime("%Y%m%d"),
+                             end_date=END.strftime("%Y%m%d")) for k, v in SERVICES.items()]
+    rows["calendar_dates"] = [dict(service_id="LV" if d.weekday() < 5 else "SAB", date=d.strftime("%Y%m%d"),
+                                   exception_type=2)
+                              for d in holidays_between(START, END) if d.weekday() < 6]
+    rows["fare_attributes"] = [dict(fare_id="TARIFA_GENERAL", price=FARE["price"], currency_type=FARE["currency"],
+                                    payment_method=0, transfers="", agency_id="SIVA",
+                                    transfer_duration=FARE["transfer_duration"])]
+    rows["feed_info"] = [dict(feed_publisher_name="ColombiaTransit",
+                              feed_publisher_url="https://github.com/ColombiaTransit/gtfs-valledupar",
+                              feed_lang="es", feed_start_date=START.strftime("%Y%m%d"),
+                              feed_end_date=END.strftime("%Y%m%d"), feed_version=FEED_VERSION,
+                              feed_contact_url="https://github.com/ColombiaTransit/gtfs-valledupar/issues")]
+
+    OUT.mkdir(parents=True, exist_ok=True)
+    for name, data in rows.items():
+        with open(OUT / f"{name}.txt", "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(data[0]), lineterminator="\n")
+            w.writeheader()
+            w.writerows(data)
+    with zipfile.ZipFile(ZIP, "w", zipfile.ZIP_DEFLATED) as z:
+        for name in rows:
+            z.write(OUT / f"{name}.txt", f"{name}.txt")
+    report["counts"] = {k: len(v) for k, v in rows.items()}
+    REPORT.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    print(json.dumps(dict(counts=report["counts"], dropped=report["dropped_stops"], routes=report["routes"]),
+                     indent=1, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
