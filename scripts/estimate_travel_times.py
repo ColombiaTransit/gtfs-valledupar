@@ -7,6 +7,7 @@ falls back to the existing commercial-speed assumption.
 import math
 import os
 from bisect import bisect_right
+from collections import Counter
 from urllib.parse import urlsplit, urlunsplit
 
 import requests
@@ -37,17 +38,22 @@ def sample(line, step):
     return [line.interpolate(line.length * i / count) for i in range(count + 1)]
 
 
-def alignment(reference, actual):
+def alignment_metrics(reference, actual):
     if reference.length <= 0 or actual.length <= 0:
-        return False
+        return {"accepted": False, "reason": "empty_geometry"}
     ratio = actual.length / reference.length
-    if not .85 <= ratio <= 1.15:
-        return False
-    if max(sample(reference, 20)[0].distance(sample(actual, 20)[0]),
-           reference.interpolate(reference.length).distance(actual.interpolate(actual.length))) > 25:
-        return False
-    return (max(p.distance(actual) for p in sample(reference, 20)) <= TOLERANCE
-            and max(p.distance(reference) for p in sample(actual, 20)) <= TOLERANCE)
+    first = reference.interpolate(0).distance(actual.interpolate(0))
+    last = reference.interpolate(reference.length).distance(actual.interpolate(actual.length))
+    forward = max(p.distance(actual) for p in sample(reference, 20))
+    reverse = max(p.distance(reference) for p in sample(actual, 20))
+    return {"accepted": .85 <= ratio <= 1.15 and max(first,last)<=25 and max(forward,reverse)<=TOLERANCE,
+            "reference_m": round(reference.length,1),"routed_m":round(actual.length,1),
+            "length_ratio":round(ratio,4),"start_snap_m":round(first,1),"end_snap_m":round(last,1),
+            "reference_to_routed_max_m":round(forward,1),"routed_to_reference_max_m":round(reverse,1)}
+
+
+def alignment(reference, actual):
+    return alignment_metrics(reference,actual)["accepted"]
 
 
 def stop_offsets(along, boundaries, seconds, dwell=DWELL_SECONDS):
@@ -94,10 +100,10 @@ class TimingModel:
             headers.update({"CF-Access-Client-Id":cid,"CF-Access-Client-Secret":secret})
         return cls(os.getenv("GRAPHHOPPER_URL", ""), os.getenv("GRAPHHOPPER_PROFILE", "bus"), headers)
 
-    def chunk(self, reference):
+    def chunk(self, reference, via_step=VIA_STEP):
         if not self.url:
             return None, "router_not_configured"
-        pts = [[p.x/LON_SCALE, p.y/LAT_SCALE] for p in sample(reference, VIA_STEP)]
+        pts = [[p.x/LON_SCALE, p.y/LAT_SCALE] for p in sample(reference, via_step)]
         try:
             response = self.session.post(self.url, json={"profile":self.profile,"points":pts,
                 "points_encoded":False,"instructions":False,"calc_points":True},
@@ -110,12 +116,13 @@ class TimingModel:
             seconds = float(path["time"])/1000
             if not math.isfinite(seconds) or not 1 <= seconds <= 1800:
                 return None, "invalid_route_duration"
-            if not alignment(reference, actual):
-                return None, "route_geometry_mismatch"
+            qa = alignment_metrics(reference, actual)
+            if not qa["accepted"]:
+                return None, {"reason":"route_geometry_mismatch", **qa}
             kmh = reference.length / seconds * 3.6
             if not 3 <= kmh <= 80:
                 return None, "implausible_running_speed"
-            return seconds, None
+            return seconds, {"geometry":qa,"via_points":len(pts)}
         except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
             return None, "routing_or_response_failure"
 
@@ -130,16 +137,30 @@ class TimingModel:
         n = max(1, math.ceil((hi-lo)/CHUNK))
         boundaries = [lo+(hi-lo)*i/n for i in range(n+1)]
         times = []
+        final_boundaries = [lo]
+        retries = []
+        # At most two smaller segments after a mismatch. Do not retry
+        # connectivity/auth errors, or relax geometric thresholds.
         for i, (a,b) in enumerate(zip(boundaries,boundaries[1:])):
             sec, reason = self.chunk(substring(reference,a,b))
-            if sec is None:
+            if sec is not None:
+                times.append(sec)
+                final_boundaries.append(b)
+                continue
+            if not isinstance(reason,dict) or reason.get("reason")!="route_geometry_mismatch":
                 return None, {"chunk":i+1, "chunks":n, "reason":reason}
-            times.append(sec)
+            middle=(a+b)/2
+            retry=[self.chunk(substring(reference,x,y),via_step=75) for x,y in ((a,middle),(middle,b))]
+            if any(sec is None for sec,_ in retry):
+                return None, {"chunk":i+1,"chunks":n,"reason":"route_geometry_mismatch",
+                              "first_attempt":reason,"split_attempts":[q for _,q in retry]}
+            retries.append(i+1)
+            times.extend(sec for sec,_ in retry)
+            final_boundaries.extend((middle,b))
         try:
-            # Rounded source chainages may be a millimeter beyond the line.
-            offsets = stop_offsets([min(hi,s) for s in along], boundaries, times)
+            offsets = stop_offsets([min(hi,s) for s in along], final_boundaries, times)
         except ValueError:
             return None, "invalid_stop_chainage"
-        return offsets, {"method":"graphhopper_bus_estimate","chunks":n,
-                         "dwell_seconds":DWELL_SECONDS,"running_seconds":round(sum(times)),
-                         "total_seconds":offsets[-1][0],"observed":False}
+        return offsets, {"method":"graphhopper_bus_estimate","chunks":len(times),
+                         "split_chunks":retries,"dwell_seconds":DWELL_SECONDS,
+                         "running_seconds":round(sum(times)),"total_seconds":offsets[-1][0],"observed":False}

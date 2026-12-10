@@ -18,6 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validate_geometry as vg  # noqa: E402
+from stop_names import normalize_name
 
 ROOT = Path("data/sivalliu")
 OUT = Path("build/gtfs")
@@ -207,7 +208,7 @@ def main():
                 raise ValueError(f"{shape_id}: fewer than two usable stops")
             along = [s["along_m"] for s in stops]
             assert along == sorted(along) and along[-1] <= dist[-1] + 1, shape_id
-            headsign = "Circular" if p["heading"] == "CIRCULAR" else clean(physical[stops[-1]["stop_id"]]["stop_name"])
+            headsign = "Circular" if p["heading"] == "CIRCULAR" else normalize_name(clean(physical[stops[-1]["stop_id"]]["stop_name"]))
             offsets = [(round((s - along[0]) / speed), round((s - along[0]) / speed)) for s in along]
             timing = dict(method="fixed_commercial_speed", speed_kmh=SPEED_KMH)
             if timer:
@@ -237,7 +238,7 @@ def main():
                                                    timepoint=1 if seq in (1, len(stops)) else 0))
                     used_stops.add(s["stop_id"])
 
-    rows["stops"] = [dict(stop_id=i, stop_name=physical[i]["stop_name"], stop_lat=physical[i]["stop_lat"],
+    rows["stops"] = [dict(stop_id=i, stop_name=normalize_name(physical[i]["stop_name"]), stop_lat=physical[i]["stop_lat"],
                           stop_lon=physical[i]["stop_lon"], location_type=0) for i in sorted(used_stops)]
     rows["agency"] = [dict(agency_id="SIVA", agency_name="SIVA - Sistema Integrado de Transporte de Valledupar",
                            agency_url="https://siva.gov.co", agency_timezone="America/Bogota",
@@ -268,6 +269,7 @@ def main():
     with zipfile.ZipFile(ZIP, "w", zipfile.ZIP_DEFLATED) as z:
         for name in rows:
             z.write(OUT / f"{name}.txt", f"{name}.txt")
+    report["normalized_stop_names"] = sum(r["stop_name"] != physical[r["stop_id"]]["stop_name"] for r in rows["stops"])
     report["counts"] = {k: len(v) for k, v in rows.items()}
     REPORT.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     print(json.dumps(dict(counts=report["counts"], dropped=report["dropped_stops"], routes=report["routes"]),

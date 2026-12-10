@@ -6,7 +6,8 @@ from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
 from build_gtfs import frequency_window, SERVICES, fare_v2_tables, holidays_between
-from estimate_travel_times import TimingModel, alignment, stop_offsets, route_url
+from estimate_travel_times import TimingModel, alignment, stop_offsets, route_url, alignment_metrics
+from stop_names import normalize_name
 from shapely.geometry import LineString
 
 class ServiceTests(unittest.TestCase):
@@ -52,3 +53,19 @@ class TimingTests(unittest.TestCase):
             result, reason=m.estimate(points,[0,1000])
         self.assertIsNone(result)
         self.assertEqual(reason["reason"],"route_geometry_mismatch")
+
+
+class StopNameTests(unittest.TestCase):
+    def test_spanish_case_and_street_suffixes(self):
+        self.assertEqual(normalize_name("  CLÍNICA SANTA MARÍA DEL CARIBE "), "Clínica Santa María del Caribe")
+        self.assertEqual(normalize_name("CALLE 14B CARRERA 10A"), "Calle 14B Carrera 10A")
+        self.assertEqual(normalize_name("I.E NUESTRA SEÑORA DE FÁTIMA"), "I.E. Nuestra Señora de Fátima")
+        self.assertEqual(normalize_name("PIR Patio I"), "PIR Patio I")
+        self.assertEqual(normalize_name("SENA"), "SENA")
+        self.assertEqual(normalize_name("CC MAYALES II"), "CC Mayales II")
+
+    def test_metrics_distinguish_reversed_shape(self):
+        a=LineString([(0,0),(100,0)])
+        q=alignment_metrics(a,LineString([(100,0),(0,0)]))
+        self.assertFalse(q["accepted"])
+        self.assertEqual(q["start_snap_m"],100)
