@@ -7,6 +7,8 @@ on:
       - scripts/build_gtfs.py
       - scripts/estimate_travel_times.py
       - scripts/stop_names.py
+      - scripts/frequency_model.py
+      - research/frequency-evidence.csv
       - scripts/review_route313.py
       - scripts/probe_show_buses.py
       - tests/**

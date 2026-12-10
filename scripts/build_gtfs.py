@@ -19,6 +19,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validate_geometry as vg  # noqa: E402
 from stop_names import normalize_name
+from frequency_model import load_frequency_evidence, preview_headway_seconds, theoretical_fleet_floor
 
 ROOT = Path("data/sivalliu")
 OUT = Path("build/gtfs")
@@ -29,25 +30,24 @@ FEED_VERSION = "0.1.0-alpha.1"
 START, END = date(2026, 12, 1), date(2027, 2, 28)
 SPEED_KMH = 22          # assumed commercial speed incl. dwell (Moovit loop times imply 22-26 km/h)
 MAX_STOP_DISTANCE = 50  # m; stops further from their shape are left out and reported
-FLEET_FACTOR = 2.0      # 2026 average 55 buses/day vs 110 in the 2024 PSO peak fleet
 SERVICES = {            # Advertised service span, NOT directional first/last dispatches.
     "LV": dict(days=(1, 1, 1, 1, 1, 0, 0), start="05:00:00", close="20:00:00"),
     "SAB": dict(days=(0, 0, 0, 0, 0, 1, 0), start="06:00:00", close="19:00:00"),
 }
 FARE = dict(price="3300.00", currency="COP", valid_to="2026-12-31")  # Verified 2026 price; 2027 and transfer terms unverified
 
-# source route -> public route. pso = 2024 PSO weekday peak headway (min).
+# Source route -> public route. Frequency evidence is maintained in research/frequency-evidence.csv.
 ROUTES = {
-    "R100": dict(short="100", long="P. Milagros / Hurtado - P. Milagros", pso=12, loop=True),
-    "R101": dict(short="101", long="P. Milagros / Hurtado - P. Milagros", pso=12, loop=True),
-    "R214": dict(short="214", long="V. Dariana / Centro - Los Cocos", pso=8),
-    "R313": dict(short="313", long="L. Morales / Centro - Mercado", pso=9),
-    "R316": dict(short="316", long="Terminal / Aeropuerto - Río Guatapurí", pso=10),
-    "R412": dict(short="412", long="450 Años / Centro - V. Rosario", pso=8),
-    "R513": dict(short="513", long="Lorenzo Morales / Terminal - Centro", pso=9, candidate="R513L"),
-    "R515": dict(short="515", long="La Nevada / Centro - C.C Mayales", pso=8),
-    "R561": dict(short="561", long="D. Alberto / Loperena - Mercado", pso=8),
-    "R562": dict(short="562", long="Terminal - Bello Horizonte / La Nevada", pso=8),
+    "R100": dict(short="100", long="P. Milagros / Hurtado - P. Milagros", loop=True),
+    "R101": dict(short="101", long="P. Milagros / Hurtado - P. Milagros", loop=True),
+    "R214": dict(short="214", long="V. Dariana / Centro - Los Cocos"),
+    "R313": dict(short="313", long="L. Morales / Centro - Mercado"),
+    "R316": dict(short="316", long="Terminal / Aeropuerto - Río Guatapurí"),
+    "R412": dict(short="412", long="450 Años / Centro - V. Rosario"),
+    "R513": dict(short="513", long="Lorenzo Morales / Terminal - Centro", candidate="R513L"),
+    "R515": dict(short="515", long="La Nevada / Centro - C.C Mayales"),
+    "R561": dict(short="561", long="D. Alberto / Loperena - Mercado"),
+    "R562": dict(short="562", long="Terminal - Bello Horizonte / La Nevada"),
 }
 EXCLUDED = {
     "R-TUR": "Festival tourist route (25 Apr - 2 May 2026 only)",
@@ -145,6 +145,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--graphhopper-times", action="store_true", help="Estimate times along source shapes using bus routing; fall back per pattern")
     args = parser.parse_args()
+    evidence = load_frequency_evidence()
+    if set(evidence) != {cfg["short"] for cfg in ROUTES.values()}:
+        raise ValueError("Frequency register must cover exactly all regular routes")
     vg.main()  # regenerates geometry-review/ (corrected shapes and ordered stops)
     patterns = json.loads(Path("geometry-review/ordered-patterns.json").read_text())
     physical = {s["stop_id"]: s for s in json.loads(Path("geometry-review/stops.json").read_text())}
@@ -156,7 +159,7 @@ def main():
         by_route.setdefault(p["route"], []).append(p)
 
     report = dict(feed_version=FEED_VERSION, excluded_routes=EXCLUDED, dropped_stops=[],
-                  assumptions=dict(speed_kmh=SPEED_KMH, fleet_factor=FLEET_FACTOR,
+                  assumptions=dict(speed_kmh=SPEED_KMH,
                                    services=SERVICES, fare=FARE, departure_cutoff="finish by advertised closing time (estimated)",
                                    headways="2024 weekday peak PSO × 2, not verified 2026 frequencies"), routes={})
     rows = {k: [] for k in ("routes", "trips", "stop_times", "shapes", "frequencies")}
@@ -180,13 +183,13 @@ def main():
             offset = length(reg["shape"])[-1]
             pats = [dict(heading="CIRCULAR", shape=reg["shape"] + ida["shape"][1:],
                          stops=reg["stops"] + [dict(r, along_m=r["along_m"] + offset) for r in ida["stops"]])]
-        headway = int(cfg["pso"] * FLEET_FACTOR * 60)
         rid = cfg["short"]
+        freq = evidence[rid]
         rows["routes"].append(dict(route_id=rid, agency_id="SIVA", route_short_name=rid,
                                    route_long_name=cfg["long"], route_type=3,
                                    route_color=colors[src].lstrip("#").upper(),
                                    route_text_color=text_color(colors[src])))
-        rinfo = report["routes"][rid] = dict(source=cfg.get("candidate", src), headway_min=headway // 60,
+        rinfo = report["routes"][rid] = dict(source=cfg.get("candidate", src), headway_min=freq["preview_lv_min"], frequency_evidence=freq,
                                              patterns={})
         for direction, p in enumerate(pats):
             shape_id = f"{rid}_{p['heading']}"
@@ -219,13 +222,14 @@ def main():
                     timing["fallback_reason"] = timing_qa
             duration = offsets[-1][0]
             rinfo["patterns"][p["heading"]] = dict(stops=len(stops), km=round(dist[-1] / 1000, 2),
-                                                   minutes=round(duration / 60), timing=timing,
+                                                   minutes=round(duration / 60), duration_seconds=duration, timing=timing,
                                                    dispatch_windows={})
             for service, sv in SERVICES.items():
                 trip_id = f"{rid}_{p['heading']}_{service}"
                 rows["trips"].append(dict(route_id=rid, service_id=service, trip_id=trip_id,
                                           trip_headsign=headsign, direction_id=min(direction, 1),
                                           shape_id=shape_id))
+                headway = preview_headway_seconds(freq, service)
                 start_time, end_time = frequency_window(sv, duration)
                 rows["frequencies"].append(dict(trip_id=trip_id, start_time=start_time, end_time=end_time,
                                                 headway_secs=headway, exact_times=0))
@@ -269,6 +273,19 @@ def main():
     with zipfile.ZipFile(ZIP, "w", zipfile.ZIP_DEFLATED) as z:
         for name in rows:
             z.write(OUT / f"{name}.txt", f"{name}.txt")
+    # A theoretical lower bound, not a reconstruction of actual bus allocation.
+    floor = {}
+    for rid, r in report["routes"].items():
+        cycle = sum(p["duration_seconds"] for p in r["patterns"].values())
+        r["preview_cycle_seconds"] = cycle
+        r["illustrative_fleet_floor"] = {s: theoretical_fleet_floor(cycle, preview_headway_seconds(evidence[rid], s)) for s in SERVICES}
+    for s in SERVICES:
+        floor[s] = sum(r["illustrative_fleet_floor"][s] for r in report["routes"].values())
+    report["frequency_audit"] = {"historical_peak_fleet_2024":sum(r["pso_2024_peak_fleet"] for r in evidence.values()),
+        "reported_average_daily_buses_2026":55,"preview_theoretical_fleet_floor":floor,
+        "interpretation":"not measured fleet assignment; excludes layover, deadhead, partial trips and irregularity",
+        "verified_current_headways":False}
+    print("FREQUENCY_AUDIT",json.dumps(report["frequency_audit"]))
     report["normalized_stop_names"] = sum(r["stop_name"] != physical[r["stop_id"]]["stop_name"] for r in rows["stops"])
     report["counts"] = {k: len(v) for k, v in rows.items()}
     REPORT.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")

@@ -28,4 +28,5 @@ def normalize_name(value):
             result.append(word.lower())
         else:
             result.append(word.title())
-    return " ".join(result)
+    normalized = " ".join(result)
+    return corrections.get(normalized, normalized)
