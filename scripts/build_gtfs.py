@@ -6,6 +6,7 @@ Output: build/gtfs/*.txt, build/gtfs-valledupar.zip, build/build-report.json.
 
 Everything schedule-related is an estimate; see ASSUMPTIONS and research/*.md.
 """
+import argparse
 import csv
 import json
 import math
@@ -23,16 +24,16 @@ OUT = Path("build/gtfs")
 ZIP = Path("build/gtfs-valledupar.zip")
 REPORT = Path("build/build-report.json")
 
-FEED_VERSION = "0.1.0-draft"
-START, END = date(2026, 12, 1), date(2027, 11, 30)
+FEED_VERSION = "0.1.0-alpha.1"
+START, END = date(2026, 12, 1), date(2027, 2, 28)
 SPEED_KMH = 22          # assumed commercial speed incl. dwell (Moovit loop times imply 22-26 km/h)
 MAX_STOP_DISTANCE = 50  # m; stops further from their shape are left out and reported
 FLEET_FACTOR = 2.0      # 2026 average 55 buses/day vs 110 in the 2024 PSO peak fleet
-SERVICES = {            # first/last departure window (Moovit; API service window ends 1 h later)
-    "LV": dict(days=(1, 1, 1, 1, 1, 0, 0), start="05:00:00", end="19:00:00"),
-    "SAB": dict(days=(0, 0, 0, 0, 0, 1, 0), start="06:00:00", end="18:00:00"),
+SERVICES = {            # Advertised service span, NOT directional first/last dispatches.
+    "LV": dict(days=(1, 1, 1, 1, 1, 0, 0), start="05:00:00", close="20:00:00"),
+    "SAB": dict(days=(0, 0, 0, 0, 0, 1, 0), start="06:00:00", close="19:00:00"),
 }
-FARE = dict(price="3300", currency="COP", transfer_duration=2700)  # Decreto 0216/2026; 45 min transfer unverified for 2026
+FARE = dict(price="3300.00", currency="COP", valid_to="2026-12-31")  # Verified 2026 price; 2027 and transfer terms unverified
 
 # source route -> public route. pso = 2024 PSO weekday peak headway (min).
 ROUTES = {
@@ -40,12 +41,12 @@ ROUTES = {
     "R101": dict(short="101", long="P. Milagros / Hurtado - P. Milagros", pso=12, loop=True),
     "R214": dict(short="214", long="V. Dariana / Centro - Los Cocos", pso=8),
     "R313": dict(short="313", long="L. Morales / Centro - Mercado", pso=9),
-    "R316": dict(short="316", long="Terminal / Gobernación - Aeropuerto", pso=10),
+    "R316": dict(short="316", long="Terminal / Aeropuerto - Río Guatapurí", pso=10),
     "R412": dict(short="412", long="450 Años / Centro - V. Rosario", pso=8),
-    "R513": dict(short="513", long="Lorenzo Morales / Terminal - Gobernación", pso=9, candidate="R513L"),
+    "R513": dict(short="513", long="Lorenzo Morales / Terminal - Centro", pso=9, candidate="R513L"),
     "R515": dict(short="515", long="La Nevada / Centro - C.C Mayales", pso=8),
     "R561": dict(short="561", long="D. Alberto / Loperena - Mercado", pso=8),
-    "R562": dict(short="562", long="La Nevada / Alcaldía - Terminal", pso=8),
+    "R562": dict(short="562", long="Terminal - Bello Horizonte / La Nevada", pso=8),
 }
 EXCLUDED = {
     "R-TUR": "Festival tourist route (25 Apr - 2 May 2026 only)",
@@ -109,7 +110,40 @@ def candidate_patterns(name, stop_map):
     return out
 
 
+def frequency_window(service, duration):
+    """Provisional dispatch span: finish a trip by the advertised system close.
+    GTFS end_time is exclusive; use a whole-minute cutoff conservatively.
+    This is not a verified terminal-specific last departure.
+    """
+    start = to_sec(service["start"])
+    close = to_sec(service["close"])
+    end = ((close - math.ceil(duration)) // 60) * 60
+    if end <= start:
+        raise ValueError("Trip duration exceeds available service window")
+    return service["start"], hms(end)
+
+
+def fare_v2_tables(start, end):
+    """Confirmed general boarding price only; no invented 2027 or transfer rule."""
+    fare_end = min(end, date.fromisoformat(FARE["valid_to"]))
+    if fare_end < start:
+        return {}, []
+    calendar = [dict(service_id="FARE_2026", monday=1, tuesday=1, wednesday=1, thursday=1,
+                     friday=1, saturday=1, sunday=1, start_date=start.strftime("%Y%m%d"),
+                     end_date=fare_end.strftime("%Y%m%d"))]
+    return {
+        "fare_products": [dict(fare_product_id="SIVA_2026", fare_product_name="Tarifa general 2026",
+                               amount=FARE["price"], currency=FARE["currency"])],
+        "timeframes": [dict(timeframe_group_id="SIVA_TARIFF_2026", start_time="00:00:00",
+                            end_time="24:00:00", service_id="FARE_2026")],
+        "fare_leg_rules": [dict(from_timeframe_group_id="SIVA_TARIFF_2026", fare_product_id="SIVA_2026")],
+    }, calendar
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--graphhopper-times", action="store_true", help="Estimate times along source shapes using bus routing; fall back per pattern")
+    args = parser.parse_args()
     vg.main()  # regenerates geometry-review/ (corrected shapes and ordered stops)
     patterns = json.loads(Path("geometry-review/ordered-patterns.json").read_text())
     physical = {s["stop_id"]: s for s in json.loads(Path("geometry-review/stops.json").read_text())}
@@ -122,10 +156,15 @@ def main():
 
     report = dict(feed_version=FEED_VERSION, excluded_routes=EXCLUDED, dropped_stops=[],
                   assumptions=dict(speed_kmh=SPEED_KMH, fleet_factor=FLEET_FACTOR,
-                                   services=SERVICES, fare=FARE), routes={})
+                                   services=SERVICES, fare=FARE, departure_cutoff="finish by advertised closing time (estimated)",
+                                   headways="2024 weekday peak PSO × 2, not verified 2026 frequencies"), routes={})
     rows = {k: [] for k in ("routes", "trips", "stop_times", "shapes", "frequencies")}
     used_stops = set()
     speed = SPEED_KMH / 3.6
+    timer = None
+    if args.graphhopper_times:
+        from estimate_travel_times import TimingModel
+        timer = TimingModel.from_environment()
 
     for src, cfg in ROUTES.items():
         if "candidate" in cfg:
@@ -164,25 +203,38 @@ def main():
                 if stops and stops[-1]["stop_id"] == s["stop_id"]:
                     continue
                 stops.append(s)
+            if len(stops) < 2:
+                raise ValueError(f"{shape_id}: fewer than two usable stops")
             along = [s["along_m"] for s in stops]
             assert along == sorted(along) and along[-1] <= dist[-1] + 1, shape_id
             headsign = "Circular" if p["heading"] == "CIRCULAR" else clean(physical[stops[-1]["stop_id"]]["stop_name"])
+            offsets = [(round((s - along[0]) / speed), round((s - along[0]) / speed)) for s in along]
+            timing = dict(method="fixed_commercial_speed", speed_kmh=SPEED_KMH)
+            if timer:
+                candidate, timing_qa = timer.estimate(p["shape"], along)
+                if candidate is not None:
+                    offsets, timing = candidate, timing_qa
+                else:
+                    timing["fallback_reason"] = timing_qa
+            duration = offsets[-1][0]
             rinfo["patterns"][p["heading"]] = dict(stops=len(stops), km=round(dist[-1] / 1000, 2),
-                                                   minutes=round((along[-1] - along[0]) / speed / 60))
+                                                   minutes=round(duration / 60), timing=timing,
+                                                   dispatch_windows={})
             for service, sv in SERVICES.items():
                 trip_id = f"{rid}_{p['heading']}_{service}"
                 rows["trips"].append(dict(route_id=rid, service_id=service, trip_id=trip_id,
                                           trip_headsign=headsign, direction_id=min(direction, 1),
                                           shape_id=shape_id))
-                rows["frequencies"].append(dict(trip_id=trip_id, start_time=sv["start"], end_time=sv["end"],
+                start_time, end_time = frequency_window(sv, duration)
+                rows["frequencies"].append(dict(trip_id=trip_id, start_time=start_time, end_time=end_time,
                                                 headway_secs=headway, exact_times=0))
+                rinfo["patterns"][p["heading"]]["dispatch_windows"][service] = dict(start=start_time, end_exclusive=end_time)
                 t0 = to_sec(sv["start"])
-                for seq, s in enumerate(stops, 1):
-                    t = hms(t0 + (s["along_m"] - along[0]) / speed)
-                    rows["stop_times"].append(dict(trip_id=trip_id, arrival_time=t, departure_time=t,
+                for seq, (s, (arr, dep)) in enumerate(zip(stops, offsets), 1):
+                    rows["stop_times"].append(dict(trip_id=trip_id, arrival_time=hms(t0 + arr), departure_time=hms(t0 + dep),
                                                    stop_id=s["stop_id"], stop_sequence=seq,
                                                    shape_dist_traveled=f"{s['along_m']:.1f}",
-                                                   timepoint=1 if seq == 1 else 0))
+                                                   timepoint=1 if seq in (1, len(stops)) else 0))
                     used_stops.add(s["stop_id"])
 
     rows["stops"] = [dict(stop_id=i, stop_name=physical[i]["stop_name"], stop_lat=physical[i]["stop_lat"],
@@ -197,9 +249,10 @@ def main():
     rows["calendar_dates"] = [dict(service_id="LV" if d.weekday() < 5 else "SAB", date=d.strftime("%Y%m%d"),
                                    exception_type=2)
                               for d in holidays_between(START, END) if d.weekday() < 6]
-    rows["fare_attributes"] = [dict(fare_id="TARIFA_GENERAL", price=FARE["price"], currency_type=FARE["currency"],
-                                    payment_method=0, transfers="", agency_id="SIVA",
-                                    transfer_duration=FARE["transfer_duration"])]
+    fare_tables, fare_calendar = fare_v2_tables(START, END)
+    rows.update(fare_tables)
+    rows["calendar"].extend(fare_calendar)
+    report["fare_coverage"] = dict(valid_to=FARE["valid_to"], transfer_rules="not modeled; 2026 terms unverified")
     rows["feed_info"] = [dict(feed_publisher_name="ColombiaTransit",
                               feed_publisher_url="https://github.com/ColombiaTransit/gtfs-valledupar",
                               feed_lang="es", feed_start_date=START.strftime("%Y%m%d"),
