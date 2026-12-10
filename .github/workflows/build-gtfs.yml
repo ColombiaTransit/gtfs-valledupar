@@ -6,6 +6,8 @@ on:
     paths:
       - scripts/build_gtfs.py
       - scripts/estimate_travel_times.py
+      - scripts/stop_names.py
+      - scripts/review_route313.py
       - tests/**
       - research/service-model-2026-12-10.md
       - scripts/check_gtfs.py
@@ -43,6 +45,13 @@ jobs:
           CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         run: python scripts/build_gtfs.py --graphhopper-times
+      - name: Research route 313 local return detour (not applied)
+        env:
+          GRAPHHOPPER_URL: ${{ vars.GRAPHHOPPER_URL }}
+          GRAPHHOPPER_PROFILE: ${{ vars.GRAPHHOPPER_PROFILE || 'bus' }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: python scripts/review_route313.py
       - name: Offline checks
         run: python scripts/check_gtfs.py
       - uses: actions/setup-java@v4
@@ -71,5 +80,6 @@ jobs:
           path: |
             build/gtfs-valledupar.zip
             build/build-report.json
+            build/route313-review.json
             build/validation/
-          retention-days: 30
+          retention-days: 7

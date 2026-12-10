@@ -14,3 +14,10 @@
 - Route 313: the official map names Torres Nando Marín in BOTH directions, but return-assigned stop 21815 is 940m off return shape; outbound 2m. ICA 21835 is 155m off return and 29m off outbound near turnaround. These observations justify targeted geometry review, not flipping the two records. Both remain excluded until stop/shape verification. Route 412 extension and R513L reconstructed stopping pattern remain provisional. 2026 posters confirm 513 Hospitalito/San Martín/Terminal references; poster landmarks are not a complete authorized stop inventory.
 
 No production release yet. All estimates documented and build outputs validated before a future alpha release.
+
+
+## Follow-up after successful baseline
+
+Run 48611635064: 8 tests, zero errors, 358 mixed_case_recommended_field notices; 10 routes, 423 stops, 18 shapes and 36 frequency rows. All 18 timing patterns fell back at a geometry mismatch. The new pass normalizes display names without changing ID/deduplication/source data, reports quantitative routing geometry mismatches and tries two smaller 75m-via chunks once on a failed original chunk. No gate relaxation. R313 stop 21815 has its own return-direction location, distinct from outbound 21808; probe the local return segment 21816–21815–21814 and verify complete pattern stop order and 50m distance. Candidate-only, do not insert an unverified detour. Stop 21835 ICA is before the source direction seam and stays excluded.
+
+The [2026 fleet report](https://elpilon.com.co/cultura/de-los-130-buses-que-llegaron-a-valledupar-73-estan-danados-y-fuera-de-servicio) still does not provide route-level current headways. Current SIVA website and official service evidence retain ten regular routes. No new authoritative route-specific headway table found. Retain the explicit provisional PSO x2 assumption, not Moovit frequencies.
