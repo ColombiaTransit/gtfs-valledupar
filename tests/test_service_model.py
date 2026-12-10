@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
 from build_gtfs import frequency_window, SERVICES, fare_v2_tables, holidays_between
-from estimate_travel_times import TimingModel, alignment, stop_offsets, route_url, alignment_metrics
+from estimate_travel_times import TimingModel, alignment, stop_offsets, route_url, alignment_metrics, directional_vias
 from stop_names import normalize_name
 from shapely.geometry import LineString
 
@@ -69,3 +69,18 @@ class StopNameTests(unittest.TestCase):
         q=alignment_metrics(a,LineString([(100,0),(0,0)]))
         self.assertFalse(q["accepted"])
         self.assertEqual(q["start_snap_m"],100)
+
+
+class DirectionalRoutingTests(unittest.TestCase):
+    def test_heading_convention(self):
+        _,north=directional_vias(LineString([(0,0),(0,100)]),50)
+        _,east=directional_vias(LineString([(0,0),(100,0)]),50)
+        _,west=directional_vias(LineString([(100,0),(0,0)]),50)
+        self.assertEqual(north,[0,0,0])
+        self.assertEqual(east,[90,90,90])
+        self.assertEqual(west,[270,270,270])
+
+    def test_remaining_mixed_case_notices(self):
+        for old,new in (("450 años","450 Años"),("PIR 450 años I","PIR 450 Años I"),
+                        ("PIR 450 años R","PIR 450 Años R"),("EDS la 15","EDS La 15")):
+            self.assertEqual(normalize_name(old),new)
