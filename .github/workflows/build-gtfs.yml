@@ -8,6 +8,7 @@ on:
       - scripts/estimate_travel_times.py
       - scripts/stop_names.py
       - scripts/review_route313.py
+      - scripts/probe_show_buses.py
       - tests/**
       - research/service-model-2026-12-10.md
       - scripts/check_gtfs.py
@@ -45,6 +46,8 @@ jobs:
           CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         run: python scripts/build_gtfs.py --graphhopper-times
+      - name: Probe public show-buses response schema (research only)
+        run: python scripts/probe_show_buses.py
       - name: Research route 313 local return detour (not applied)
         env:
           GRAPHHOPPER_URL: ${{ vars.GRAPHHOPPER_URL }}
@@ -81,5 +84,6 @@ jobs:
             build/gtfs-valledupar.zip
             build/build-report.json
             build/route313-review.json
+            build/vehicle-observation.json
             build/validation/
           retention-days: 7

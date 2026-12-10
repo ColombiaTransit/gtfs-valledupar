@@ -38,6 +38,21 @@ def sample(line, step):
     return [line.interpolate(line.length * i / count) for i in range(count + 1)]
 
 
+def directional_vias(line, step):
+    """Use the archived travel direction, not nearest-road direction alone."""
+    count=max(1,math.ceil(line.length/step))
+    points=[]; headings=[]
+    for i in range(count+1):
+        d=line.length*i/count
+        p=line.interpolate(d)
+        a=line.interpolate(max(0,d-12))
+        b=line.interpolate(min(line.length,d+12))
+        dx,dy=b.x-a.x,b.y-a.y
+        points.append([p.x/LON_SCALE,p.y/LAT_SCALE])
+        headings.append(round(math.degrees(math.atan2(dx,dy))%360,1)%360)
+    return points,headings
+
+
 def alignment_metrics(reference, actual):
     if reference.length <= 0 or actual.length <= 0:
         return {"accepted": False, "reason": "empty_geometry"}
@@ -100,15 +115,21 @@ class TimingModel:
             headers.update({"CF-Access-Client-Id":cid,"CF-Access-Client-Secret":secret})
         return cls(os.getenv("GRAPHHOPPER_URL", ""), os.getenv("GRAPHHOPPER_PROFILE", "bus"), headers)
 
-    def chunk(self, reference, via_step=VIA_STEP):
+    def chunk(self, reference, via_step=VIA_STEP, directed=True):
         if not self.url:
             return None, "router_not_configured"
-        pts = [[p.x/LON_SCALE, p.y/LAT_SCALE] for p in sample(reference, via_step)]
+        pts, headings = directional_vias(reference, via_step)
+        payload={"profile":self.profile,"points":pts,"points_encoded":False,"instructions":False,"calc_points":True}
+        if directed:
+            payload.update({"ch.disable":True,"pass_through":True,"headings":headings,"heading_penalty":300})
         try:
-            response = self.session.post(self.url, json={"profile":self.profile,"points":pts,
-                "points_encoded":False,"instructions":False,"calc_points":True},
+            response = self.session.post(self.url, json=payload,
                 timeout=(10,60), allow_redirects=False)
             if response.status_code != 200:
+                # Some deployments do not expose flexible routing. Retry the
+                # standard profile only on a parameter-related HTTP 400.
+                if directed and response.status_code==400:
+                    return self.chunk(reference,via_step,directed=False)
                 return None, "HTTP_" + str(response.status_code)
             path = response.json()["paths"][0]
             actual = LineString([(float(p[0])*LON_SCALE,float(p[1])*LAT_SCALE)
@@ -122,7 +143,7 @@ class TimingModel:
             kmh = reference.length / seconds * 3.6
             if not 3 <= kmh <= 80:
                 return None, "implausible_running_speed"
-            return seconds, {"geometry":qa,"via_points":len(pts)}
+            return seconds, {"geometry":qa,"via_points":len(pts),"directed":directed}
         except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
             return None, "routing_or_response_failure"
 

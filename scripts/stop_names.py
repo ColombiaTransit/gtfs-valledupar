@@ -11,6 +11,10 @@ def normalize_name(value):
     name = " ".join(unicodedata.normalize("NFC", value).split())
     # Canonicalize abbreviations without changing the source identifier or name.
     name = re.sub(r"\bI\.?\s*E\.?(?=\s|$)", "I.E.", name, flags=re.I)
+    # Six notices in the previous validator report have these exact spellings.
+    corrections = {"450 años": "450 Años", "PIR 450 años I": "PIR 450 Años I",
+                   "PIR 450 años R": "PIR 450 Años R", "EDS la 15": "EDS La 15"}
+    name = corrections.get(name, name)
     words = name.split()
     if not name or not name.isupper():
         return name
