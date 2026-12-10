@@ -1,0 +1,145 @@
+"""Conservative GraphHopper travel-time estimates constrained to SIVA API geometry.
+
+The router does not establish passenger boarding or observed schedules. Every
+chunk must match the archived line. If any chunk fails, the entire pattern
+falls back to the existing commercial-speed assumption.
+"""
+import math
+import os
+from bisect import bisect_right
+from urllib.parse import urlsplit, urlunsplit
+
+import requests
+from shapely.geometry import LineString
+from shapely.ops import substring
+
+from validate_geometry import xy
+
+LON_SCALE, LAT_SCALE = 109400, 110600
+VIA_STEP = 150
+CHUNK = 1500
+TOLERANCE = 50
+DWELL_SECONDS = 15
+
+
+def route_url(raw):
+    u = urlsplit(raw)
+    if u.scheme not in ("http", "https") or not u.netloc or u.username or u.password:
+        raise ValueError("Invalid GraphHopper URL")
+    path = u.path.rstrip("/")
+    if path.endswith(("/route", "/info")):
+        path = path.rsplit("/", 1)[0]
+    return urlunsplit((u.scheme, u.netloc, path + "/route", u.query, ""))
+
+
+def sample(line, step):
+    count = max(1, math.ceil(line.length / step))
+    return [line.interpolate(line.length * i / count) for i in range(count + 1)]
+
+
+def alignment(reference, actual):
+    if reference.length <= 0 or actual.length <= 0:
+        return False
+    ratio = actual.length / reference.length
+    if not .85 <= ratio <= 1.15:
+        return False
+    if max(sample(reference, 20)[0].distance(sample(actual, 20)[0]),
+           reference.interpolate(reference.length).distance(actual.interpolate(actual.length))) > 25:
+        return False
+    return (max(p.distance(actual) for p in sample(reference, 20)) <= TOLERANCE
+            and max(p.distance(reference) for p in sample(actual, 20)) <= TOLERANCE)
+
+
+def stop_offsets(along, boundaries, seconds, dwell=DWELL_SECONDS):
+    """Interpolate routed chunk running times along reference chainage."""
+    if len(boundaries) != len(seconds) + 1 or len(along) < 2:
+        raise ValueError("Invalid timing intervals")
+    if any(b <= a for a, b in zip(boundaries, boundaries[1:])) or any(s <= 0 for s in seconds):
+        raise ValueError("Invalid chunk duration/length")
+    if along[0] < boundaries[0] - .01 or along[-1] > boundaries[-1] + .01:
+        raise ValueError("Stop outside timing coverage")
+    if any(b <= a for a,b in zip(along, along[1:])):
+        raise ValueError("Stop chainage not strictly increasing")
+    cumulative = [0.0]
+    for sec in seconds:
+        cumulative.append(cumulative[-1] + sec)
+    rows = []
+    previous_departure = 0
+    for i, pos in enumerate(along):
+        pos = min(boundaries[-1], max(boundaries[0], pos))
+        j = min(len(seconds)-1, bisect_right(boundaries, pos) - 1)
+        elapsed = cumulative[j] + seconds[j] * (pos-boundaries[j])/(boundaries[j+1]-boundaries[j])
+        arr = 0 if i == 0 else max(previous_departure + 1, round(elapsed + max(0, i-1) * dwell))
+        dep = arr + (dwell if 0 < i < len(along)-1 else 0)
+        rows.append((arr, dep))
+        previous_departure = dep
+    return rows
+
+
+class TimingModel:
+    def __init__(self, url, profile, headers):
+        self.url = route_url(url) if url else None
+        self.profile = profile
+        self.session = requests.Session()
+        self.session.headers.update(headers)
+
+    @classmethod
+    def from_environment(cls):
+        cid = os.getenv("CF_ACCESS_CLIENT_ID", "")
+        secret = os.getenv("CF_ACCESS_CLIENT_SECRET", "")
+        if bool(cid) != bool(secret):
+            raise ValueError("Incomplete GraphHopper access configuration")
+        headers = {"Accept":"application/json","User-Agent":"ColombiaTransit bus timing research"}
+        if cid:
+            headers.update({"CF-Access-Client-Id":cid,"CF-Access-Client-Secret":secret})
+        return cls(os.getenv("GRAPHHOPPER_URL", ""), os.getenv("GRAPHHOPPER_PROFILE", "bus"), headers)
+
+    def chunk(self, reference):
+        if not self.url:
+            return None, "router_not_configured"
+        pts = [[p.x/LON_SCALE, p.y/LAT_SCALE] for p in sample(reference, VIA_STEP)]
+        try:
+            response = self.session.post(self.url, json={"profile":self.profile,"points":pts,
+                "points_encoded":False,"instructions":False,"calc_points":True},
+                timeout=(10,60), allow_redirects=False)
+            if response.status_code != 200:
+                return None, "HTTP_" + str(response.status_code)
+            path = response.json()["paths"][0]
+            actual = LineString([(float(p[0])*LON_SCALE,float(p[1])*LAT_SCALE)
+                                 for p in path["points"]["coordinates"]])
+            seconds = float(path["time"])/1000
+            if not math.isfinite(seconds) or not 1 <= seconds <= 1800:
+                return None, "invalid_route_duration"
+            if not alignment(reference, actual):
+                return None, "route_geometry_mismatch"
+            kmh = reference.length / seconds * 3.6
+            if not 3 <= kmh <= 80:
+                return None, "implausible_running_speed"
+            return seconds, None
+        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
+            return None, "routing_or_response_failure"
+
+    def estimate(self, points, along):
+        if not self.url:
+            return None, "router_not_configured"
+        reference = LineString([xy(p) for p in points])
+        lo, hi = along[0], min(along[-1], reference.length)
+        if hi <= lo:
+            return None, "invalid_chainage"
+        # Cover first boarding to final alighting; keep archived chainages.
+        n = max(1, math.ceil((hi-lo)/CHUNK))
+        boundaries = [lo+(hi-lo)*i/n for i in range(n+1)]
+        times = []
+        for i, (a,b) in enumerate(zip(boundaries,boundaries[1:])):
+            sec, reason = self.chunk(substring(reference,a,b))
+            if sec is None:
+                return None, {"chunk":i+1, "chunks":n, "reason":reason}
+            times.append(sec)
+        try:
+            # Rounded source chainages may be a millimeter beyond the line.
+            offsets = stop_offsets([min(hi,s) for s in along], boundaries, times)
+        except ValueError:
+            return None, "invalid_stop_chainage"
+        return offsets, {"method":"graphhopper_bus_estimate","chunks":n,
+                         "dwell_seconds":DWELL_SECONDS,"running_seconds":round(sum(times)),
+                         "total_seconds":offsets[-1][0],"observed":False}
