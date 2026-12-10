@@ -8,6 +8,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
 from build_gtfs import frequency_window, SERVICES, fare_v2_tables, holidays_between
 from estimate_travel_times import TimingModel, alignment, stop_offsets, route_url, alignment_metrics, directional_vias
 from stop_names import normalize_name
+from frequency_model import load_frequency_evidence, preview_headway_seconds, theoretical_fleet_floor
 from shapely.geometry import LineString
 
 class ServiceTests(unittest.TestCase):
@@ -84,3 +85,22 @@ class DirectionalRoutingTests(unittest.TestCase):
         for old,new in (("450 años","450 Años"),("PIR 450 años I","PIR 450 Años I"),
                         ("PIR 450 años R","PIR 450 Años R"),("EDS la 15","EDS La 15")):
             self.assertEqual(normalize_name(old),new)
+
+
+class FrequencyEvidenceTests(unittest.TestCase):
+    def test_exact_baseline(self):
+        rows=load_frequency_evidence()
+        self.assertEqual(len(rows),10)
+        self.assertEqual(sum(r["pso_2024_peak_fleet"] for r in rows.values()),110)
+        expected={"100":1440,"101":1440,"214":960,"313":1080,"316":1200,
+                  "412":960,"513":1080,"515":960,"561":960,"562":960}
+        for rid,row in rows.items():
+            for service in ("LV","SAB"):
+                self.assertEqual(preview_headway_seconds(row,service),expected[rid])
+
+    def test_theoretical_fleet_floor(self):
+        self.assertEqual(theoretical_fleet_floor(5100,1440),4)
+        self.assertEqual(theoretical_fleet_floor(2400,1080),3)
+
+    def test_actual_raw_uppercase_name(self):
+        self.assertEqual(normalize_name("EDS LA 15"),"EDS La 15")
