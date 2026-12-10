@@ -1,0 +1,92 @@
+name: Publish validated Valledupar GTFS prerelease
+on:
+  push:
+    branches:
+      - publish-v0.1.0-alpha.1
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/publish-v0.1.0-alpha.1'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ColombiaTransit/gtfs-valledupar
+      TARGET: c0cda183172957a34aef084c74af47da7f17e323
+      TESTED: 2ff3188f61b633f9ffc2a13678b6348c7cb6f799
+      TAG: v0.1.0-alpha.1
+      RUN_ID: '48615276198'
+      ARTIFACT_ID: '16438335854'
+    steps:
+      - name: Confirm validated commit and exact artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .conclusion)" = success
+          test "$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .head_sha)" = "$TESTED"
+          test "$(gh api "repos/$REPO/git/commits/$TESTED" --jq .tree.sha)" = "$(gh api "repos/$REPO/git/commits/$TARGET" --jq .tree.sha)"
+          test "$(gh api "repos/$REPO/pulls/5" --jq .merged)" = true
+          test "$(gh api "repos/$REPO/actions/artifacts/$ARTIFACT_ID" --jq .expired)" = false
+          test "$(gh api "repos/$REPO/actions/artifacts/$ARTIFACT_ID" --jq .workflow_run.id)" = "$RUN_ID"
+          test "$(gh api "repos/$REPO/actions/artifacts/$ARTIFACT_ID" --jq .digest)" = sha256:d5cfc6600f1fddcdf276e889650d486ff4d37141764b88676d9279219e5dc03c
+      - name: Download original validated build
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" --repo "$REPO" --name gtfs-valledupar-draft --dir verified
+          find verified -type f -print
+      - name: Verify the original GTFS and validator report
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import csv, io, json, zipfile, shutil
+          from pathlib import Path
+          def one(name):
+              paths = list(Path("verified").rglob(name))
+              assert len(paths) == 1, (name, paths)
+              return paths[0]
+          report = json.loads(one("report.json").read_text(encoding="utf-8"))
+          assert not any(n.get("totalNotices",0) for n in report.get("notices",[]) if n.get("severity") in ("ERROR","WARNING")), "Validator errors or warnings"
+          feed = one("gtfs-valledupar.zip")
+          with zipfile.ZipFile(feed) as z:
+              assert z.testzip() is None
+              for name,count in (("routes.txt",10),("stops.txt",423),("trips.txt",36),("stop_times.txt",1278),("frequencies.txt",36)):
+                  assert len(list(csv.DictReader(io.TextIOWrapper(z.open(name),encoding="utf-8-sig")))) == count, name
+              assert len({r["shape_id"] for r in csv.DictReader(io.TextIOWrapper(z.open("shapes.txt"),encoding="utf-8-sig"))}) == 18
+          Path("release").mkdir()
+          shutil.copyfile(feed, "release/gtfs-valledupar.zip")
+          shutil.copyfile(one("report.json"),"release/validation-report.json")
+          shutil.copyfile(one("build-report.json"),"release/build-report.json")
+          PY
+          (cd release && sha256sum gtfs-valledupar.zip > gtfs-valledupar.zip.sha256)
+      - name: Publish prerelease with validated feed
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/notes.md <<'NOTES'
+          # Valledupar (SIVA) GTFS — v0.1.0-alpha.1
+
+          First research GTFS prerelease. This is the exact feed built and validated in [run 48615276198](https://github.com/ColombiaTransit/gtfs-valledupar/actions/runs/48615276198), not a newly generated feed.
+
+          - 10 regular routes, 423 stops, 18 shapes, 36 trip templates and 36 frequency records.
+          - 15 unit tests passed; offline and MobilityData validator checks: zero errors and zero warnings.
+          - Weekdays 05:00–20:00; Saturdays 06:00–19:00, no regular service Sundays or Colombian holidays. Terminal-specific departure cutoffs are estimates.
+          - Preview headways of 16–24 minutes based on twice the October 2024 weekday-peak PSO intervals; current headways have not been independently measured. Both R513L directions use accepted GraphHopper estimates; the other 16 patterns use the 22 km/h commercial-speed assumption.
+          - Service calendar: 1 December 2026–28 February 2027. Fares v2: COP 3,300, confirmed 2026 period only.
+          - Source: archived SIVAlliu transport-network data and official SIVA operational documents, with source and assumptions documented in the repository.
+
+          **Research preview, not a fully verified production timetable.** R313 has two omitted source stops pending geometry review. R412 and R513L operational alignment, variant services, actual departure intervals and 2027 fares still require confirmation. Zero validator notices do not guarantee operational accuracy.
+
+          Download `gtfs-valledupar.zip`; SHA-256 checksum, build report and validator report are included.
+          NOTES
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            test "$(gh release view "$TAG" --repo "$REPO" --json isPrerelease --jq .isPrerelease)" = true
+            test "$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq .object.sha)" = "$TARGET"
+            echo "Release already exists; refusing to overwrite its assets"
+            exit 0
+          fi
+          gh release create "$TAG" --repo "$REPO" --target "$TARGET" --title "Valledupar GTFS v0.1.0-alpha.1" --prerelease --latest=false --notes-file /tmp/notes.md release/gtfs-valledupar.zip release/gtfs-valledupar.zip.sha256 release/validation-report.json release/build-report.json
+          gh release view "$TAG" --repo "$REPO" --json url,isPrerelease,assets
