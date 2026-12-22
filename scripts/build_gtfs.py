@@ -1,4 +1,4 @@
-"""Build a DRAFT GTFS feed for SIVA Valledupar from the archived SIVAlliu snapshot.
+"""Build the GTFS feed for SIVA Valledupar from the archived SIVAlliu snapshot.
 
 Inputs: data/sivalliu (raw API snapshot), research/r513l-candidate-patterns.json,
 and the corrected patterns produced by scripts/validate_geometry.py.
@@ -7,14 +7,16 @@ Output: build/gtfs/*.txt, build/gtfs-valledupar.zip, build/build-report.json.
 Everything schedule-related is an estimate; see ASSUMPTIONS and research/*.md.
 """
 import argparse
+import calendar
 import csv
 import json
 import math
 import re
 import sys
 import zipfile
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validate_geometry as vg  # noqa: E402
@@ -26,8 +28,8 @@ OUT = Path("build/gtfs")
 ZIP = Path("build/gtfs-valledupar.zip")
 REPORT = Path("build/build-report.json")
 
-FEED_VERSION = "0.1.0-alpha.1"
-START, END = date(2026, 12, 1), date(2027, 2, 28)
+CALENDAR_MONTHS = 3     # rolling window from the build date; the release workflow rebuilds monthly
+ROUTE_NOTE = "Frecuencias y tiempos de recorrido estimados; SIVA no publica una programación por ruta."
 SPEED_KMH = 22          # assumed commercial speed incl. dwell (Moovit loop times imply 22-26 km/h)
 MAX_STOP_DISTANCE = 50  # m; stops further from their shape are left out and reported
 SERVICES = {            # Advertised service span, NOT directional first/last dispatches.
@@ -56,6 +58,13 @@ EXCLUDED = {
     "R561DA": "Variant without public evidence of separate service",
     "R513L": "Used as current R513 alignment (temporary extension 20-09-2025)",
 }
+
+
+def end_date(start):
+    """Last day of the rolling calendar."""
+    year, month = divmod(start.year * 12 + start.month - 1 + CALENDAR_MONTHS, 12)
+    day = min(start.day, calendar.monthrange(year, month + 1)[1])
+    return date(year, month + 1, day) - timedelta(days=1)
 
 
 def holidays_between(a, b):
@@ -129,7 +138,7 @@ def fare_v2_tables(start, end):
     fare_end = min(end, date.fromisoformat(FARE["valid_to"]))
     if fare_end < start:
         return {}, []
-    calendar = [dict(service_id="FARE_2026", monday=1, tuesday=1, wednesday=1, thursday=1,
+    fare_calendar = [dict(service_id="FARE_2026", monday=1, tuesday=1, wednesday=1, thursday=1,
                      friday=1, saturday=1, sunday=1, start_date=start.strftime("%Y%m%d"),
                      end_date=fare_end.strftime("%Y%m%d"))]
     return {
@@ -138,13 +147,17 @@ def fare_v2_tables(start, end):
         "timeframes": [dict(timeframe_group_id="SIVA_TARIFF_2026", start_time="00:00:00",
                             end_time="24:00:00", service_id="FARE_2026")],
         "fare_leg_rules": [dict(from_timeframe_group_id="SIVA_TARIFF_2026", fare_product_id="SIVA_2026")],
-    }, calendar
+    }, fare_calendar
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--graphhopper-times", action="store_true", help="Estimate times along source shapes using bus routing; fall back per pattern")
+    parser.add_argument("--start", type=date.fromisoformat, default=datetime.now(ZoneInfo("America/Bogota")).date(),
+                        help="First service date (default: today in Colombia)")
     args = parser.parse_args()
+    START, END = args.start, end_date(args.start)
+    feed_version = START.strftime("%Y%m%d")
     evidence = load_frequency_evidence()
     if set(evidence) != {cfg["short"] for cfg in ROUTES.values()}:
         raise ValueError("Frequency register must cover exactly all regular routes")
@@ -158,7 +171,7 @@ def main():
     for p in patterns:
         by_route.setdefault(p["route"], []).append(p)
 
-    report = dict(feed_version=FEED_VERSION, excluded_routes=EXCLUDED, dropped_stops=[],
+    report = dict(feed_version=feed_version, excluded_routes=EXCLUDED, dropped_stops=[],
                   assumptions=dict(speed_kmh=SPEED_KMH,
                                    services=SERVICES, fare=FARE, departure_cutoff="finish by advertised closing time (estimated)",
                                    headways="2024 weekday peak PSO × 2, not verified 2026 frequencies"), routes={})
@@ -186,7 +199,7 @@ def main():
         rid = cfg["short"]
         freq = evidence[rid]
         rows["routes"].append(dict(route_id=rid, agency_id="SIVA", route_short_name=rid,
-                                   route_long_name=cfg["long"], route_type=3,
+                                   route_long_name=cfg["long"], route_desc=ROUTE_NOTE, route_type=3,
                                    route_color=colors[src].lstrip("#").upper(),
                                    route_text_color=text_color(colors[src])))
         rinfo = report["routes"][rid] = dict(source=cfg.get("candidate", src), headway_min=freq["preview_lv_min"], frequency_evidence=freq,
@@ -261,7 +274,7 @@ def main():
     rows["feed_info"] = [dict(feed_publisher_name="ColombiaTransit",
                               feed_publisher_url="https://github.com/ColombiaTransit/gtfs-valledupar",
                               feed_lang="es", feed_start_date=START.strftime("%Y%m%d"),
-                              feed_end_date=END.strftime("%Y%m%d"), feed_version=FEED_VERSION,
+                              feed_end_date=END.strftime("%Y%m%d"), feed_version=feed_version,
                               feed_contact_url="https://github.com/ColombiaTransit/gtfs-valledupar/issues")]
 
     OUT.mkdir(parents=True, exist_ok=True)

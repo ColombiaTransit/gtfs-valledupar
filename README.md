@@ -1,10 +1,12 @@
 # GTFS Valledupar
 
-Research and development of a GTFS feed for SIVA, the public transport system of Valledupar, Colombia.
+GTFS feed for SIVA, the public transport system of Valledupar, Colombia.
 
-## Draft feed (v0.1.0-alpha.1)
+**Download:** https://github.com/ColombiaTransit/gtfs-valledupar/releases/latest/download/gtfs-valledupar.zip
 
-`python scripts/build_gtfs.py` builds `build/gtfs-valledupar.zip` from the archived SIVAlliu API snapshot in `data/sivalliu`. `python scripts/check_gtfs.py` runs offline checks. The workflow `build-gtfs.yml` builds the feed and runs the MobilityData validator.
+This feed is unofficial. Routes and stops come from SIVA's own app data; **headways and run times are estimates**. The [release notes](https://github.com/ColombiaTransit/gtfs-valledupar/releases/latest) list all assumptions.
+
+## Contents of the feed
 
 What is solid:
 - **Stops and shapes:** from the SIVA API, with geometry corrections (see `research/geometry-audit-*.md` and `research/direction-review-*.md`).
@@ -23,14 +25,21 @@ Excluded:
 - **Variants R313L, R515N and R561DA:** no public evidence that they run as separate services.
 - **Two R313 stops:** more than 50 m from their shape.
 
-See `build/build-report.json` after a build.
+## Building and releasing
+
+`python scripts/build_gtfs.py` builds `build/gtfs-valledupar.zip` from the archived SIVAlliu data in `data/sivalliu`. The calendar covers three months from the build date; use `--start` for another date. `python scripts/check_gtfs.py` runs offline checks, and `build/build-report.json` describes the result.
+
+*Build and validate GTFS* does the same with the MobilityData validator. *Release GTFS* publishes the feed when the data or scripts change on `main`, and every month to extend the calendar. The download address stays the same.
 
 ## Research
 
 - [SIVAlliu Android application](research/sivalliu.md): source for routes, stops and shapes.
 - [Service evidence](research/siva-service-evidence.md): headways, calendar, route changes, fares.
 - [Geometry audit](research/geometry-audit-2026-11-26.md), [direction review](research/direction-review-2026-11-26.md) and [R513L reconstruction](research/r513l-stop-reconstruction.md).
+- [December 2026 service-model review](research/service-model-2026-12-10.md).
 
-Not published as production data. Headways must be measured (for example with the `show-buses` endpoint) before release.
+## Next steps
 
-- [December 2026 service-model review](research/service-model-2026-12-10.md). The current build is a draft with estimated headways, travel times and departure cutoffs.
+- Replace the estimated headways with SIVA's current operating plan. A [request](research/solicitud-pso-vigente.md) is drafted but not sent.
+- Verify the 2027 fare and add it.
+- Check whether the diversions of February 2026 still apply.

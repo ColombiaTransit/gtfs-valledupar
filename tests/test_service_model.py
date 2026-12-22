@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
-from build_gtfs import frequency_window, SERVICES, fare_v2_tables, holidays_between
+from build_gtfs import frequency_window, SERVICES, fare_v2_tables, holidays_between, end_date
 from estimate_travel_times import TimingModel, alignment, stop_offsets, route_url, alignment_metrics, directional_vias
 from stop_names import normalize_name
 from frequency_model import load_frequency_evidence, preview_headway_seconds, theoretical_fleet_floor
@@ -21,6 +21,10 @@ class ServiceTests(unittest.TestCase):
         self.assertIn(date(2026,12,8),dates)
         self.assertIn(date(2027,1,1),dates)
         self.assertIn(date(2027,1,11),dates)
+
+    def test_rolling_calendar(self):
+        self.assertEqual(end_date(date(2026,12,22)),date(2027,3,21))
+        self.assertEqual(end_date(date(2026,11,30)),date(2027,2,27))
 
     def test_fare_expires(self):
         tables, cal=fare_v2_tables(date(2026,12,1),date(2027,2,28))
