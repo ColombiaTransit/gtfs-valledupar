@@ -35,6 +35,7 @@ Excluded:
 
 - [SIVAlliu Android application](research/sivalliu.md): source for routes, stops and shapes.
 - [Service evidence](research/siva-service-evidence.md): headways, calendar, route changes, fares.
+- [Travel direction](research/travel-direction-2026-12-22.md): why the order in the app is turned round.
 - [Geometry audit](research/geometry-audit-2026-11-26.md), [direction review](research/direction-review-2026-11-26.md) and [R513L reconstruction](research/r513l-stop-reconstruction.md).
 - [December 2026 service-model review](research/service-model-2026-12-10.md).
 

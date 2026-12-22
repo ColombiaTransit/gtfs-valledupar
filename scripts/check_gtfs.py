@@ -74,6 +74,7 @@ if set(stops) - used_stops:
 for tid in trips:
     if tid not in by_trip:
         errors.append(f"trip {tid} has no stop_times")
+right = left = 0
 for tid, rows in by_trip.items():
     rows.sort(key=lambda r: int(r["stop_sequence"]))
     shape_len = shapes[trips[tid]["shape_id"]][-1][1]
@@ -99,13 +100,21 @@ for tid, rows in by_trip.items():
     for r in rows:
         la, lo = stops[r["stop_id"]]
         x, y = lo * k, la
-        best = math.inf
+        best, side = math.inf, 0
         for (ax, ay), (bx, by) in seg:
             u, v = bx - ax, by - ay
             q = max(0, min(1, ((x - ax) * u + (y - ay) * v) / (u * u + v * v or 1)))
-            best = min(best, math.hypot(x - ax - q * u, y - ay - q * v) * 111320)
+            d = math.hypot(x - ax - q * u, y - ay - q * v) * 111320
+            if d < best:
+                best, side = d, u * (y - ay) - v * (x - ax)
+        if best > 2:
+            right, left = right + (side < 0), left + (side > 0)
         if best > 50:
             warnings.append(f"{tid}: stop {r['stop_id']} {best:.0f} m from shape")
+
+# Traffic keeps right. Many stops on the left mean that the lines run backwards.
+if right < 2 * left:
+    errors.append(f"{left} of {left + right} stops lie on the left of the line; travel direction reversed?")
 
 for r in t["frequencies"]:
     if r["trip_id"] not in trips:
@@ -128,6 +137,7 @@ for e in errors:
     print("ERROR", e)
 for w in sorted(set(warnings)):
     print("WARN ", w)
+print(f"stops right of the line {right}, left {left}")
 print(f"{len(errors)} errors, {len(set(warnings))} warnings; "
       f"{len(t['routes'])} routes, {len(trips)} trips, {len(stops)} stops, {len(shapes)} shapes")
 sys.exit(1 if errors else 0)

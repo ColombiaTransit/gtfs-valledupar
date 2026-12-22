@@ -36,7 +36,7 @@ Valid from {day(info['feed_start_date'])} to {day(info['feed_end_date'])}. {len(
 
 ## From published sources
 
-- **Routes and stops:** the public route data behind SIVA's SIVAlliu app, archived in November 2026, with geometry corrections.
+- **Routes and stops:** the public route data behind SIVA's SIVAlliu app, archived in November 2026, with geometry corrections. The app stores trips from end to start; the feed turns them round. Releases before this correction ran in the wrong direction.
 - **Service hours:** weekdays 05:00–20:00 and Saturdays 06:00–19:00, from SIVA's 2026 route posters. No service on Sundays and public holidays.
 - **Fare:** {fare}
 
