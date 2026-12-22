@@ -88,6 +88,17 @@ def clean(name):
     return name.title() if name.isupper() else name
 
 
+def reversed_pattern(p):
+    """SIVAlliu stores lines and stops from the end of a trip to its start.
+
+    The source itself says so: IDA starts at start_stop ("PIR ... I") and REGRESO ends at
+    end_stop ("PIR ... R"). One-way streets and the side of the road of the stops agree.
+    """
+    total = length(p["shape"])[-1]
+    return dict(heading=p["heading"], shape=p["shape"][::-1],
+                stops=[dict(s, along_m=max(0.0, total - s["along_m"])) for s in p["stops"][::-1]])
+
+
 def text_color(hex_color):
     r, g, b = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
     return "000000" if 0.299 * r + 0.587 * g + 0.114 * b > 150 else "FFFFFF"
@@ -187,15 +198,14 @@ def main():
         if "candidate" in cfg:
             pats = candidate_patterns(cfg["candidate"], stop_map)
         else:
-            pats = [dict(heading=p["heading"], shape=p["shape"], stops=p["stops"]) for p in by_route[src]]
+            pats = [reversed_pattern(p) for p in by_route[src]]
         if cfg.get("loop"):
-            # One full loop per departure from the PIR terminal: REGRESO leaves the PIR,
-            # IDA returns to it (source IDA patterns end at "PIR ... I").
+            # One full loop per departure from the PIR terminal: IDA leaves the PIR, REGRESO returns to it.
             ida = next(p for p in pats if p["heading"] == "IDA")
             reg = next(p for p in pats if p["heading"] == "REGRESO")
-            offset = length(reg["shape"])[-1]
-            pats = [dict(heading="CIRCULAR", shape=reg["shape"] + ida["shape"][1:],
-                         stops=reg["stops"] + [dict(r, along_m=r["along_m"] + offset) for r in ida["stops"]])]
+            offset = length(ida["shape"])[-1]
+            pats = [dict(heading="CIRCULAR", shape=ida["shape"] + reg["shape"][1:],
+                         stops=ida["stops"] + [dict(r, along_m=r["along_m"] + offset) for r in reg["stops"]])]
         rid = cfg["short"]
         freq = evidence[rid]
         rows["routes"].append(dict(route_id=rid, agency_id="SIVA", route_short_name=rid,

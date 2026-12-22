@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
-from build_gtfs import frequency_window, SERVICES, fare_v2_tables, holidays_between, end_date
+from build_gtfs import reversed_pattern, frequency_window, SERVICES, fare_v2_tables, holidays_between, end_date
 from estimate_travel_times import TimingModel, alignment, stop_offsets, route_url, alignment_metrics, directional_vias
 from stop_names import normalize_name
 from frequency_model import load_frequency_evidence, preview_headway_seconds, theoretical_fleet_floor
@@ -31,6 +31,15 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(cal[0]["end_date"],"20261231")
         self.assertEqual(tables["fare_products"][0]["amount"],"3300.00")
         self.assertEqual(fare_v2_tables(date(2027,1,1),date(2027,2,28)),({},[]))
+
+class DirectionTests(unittest.TestCase):
+    def test_source_order_is_turned_round(self):
+        a, b = dict(longitude=-73.25, latitude=10.40), dict(longitude=-73.25, latitude=10.41)
+        p = reversed_pattern(dict(heading="IDA", shape=[a, b], stops=[dict(id=1, along_m=100.0), dict(id=2, along_m=900.0)]))
+        self.assertEqual(p["shape"], [b, a])
+        self.assertEqual([s["id"] for s in p["stops"]], [2, 1])
+        self.assertAlmostEqual(p["stops"][1]["along_m"] - p["stops"][0]["along_m"], 800)
+
 
 class TimingTests(unittest.TestCase):
     def test_alignment(self):
